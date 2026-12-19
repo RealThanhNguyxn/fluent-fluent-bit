@@ -97,6 +97,31 @@ static struct flb_route_payload *route_payload_find(struct cfl_list *payloads,
     return NULL;
 }
 
+static int write_direct_route_metadata(struct flb_input_chunk *chunk,
+                                       char *tag, int tag_len,
+                                       const struct flb_chunk_direct_route *routes,
+                                       int route_count)
+{
+    int ret;
+    ssize_t old_size = -1;
+    ssize_t new_size;
+
+    if (chunk->fs_counted == FLB_TRUE) {
+        old_size = flb_input_chunk_get_real_size(chunk);
+    }
+
+    ret = flb_input_chunk_write_header_v2(chunk->chunk, chunk->event_type,
+                                          tag, tag_len, routes, route_count);
+    if (ret == 0 && old_size >= 0) {
+        new_size = flb_input_chunk_get_real_size(chunk);
+        if (new_size >= 0 && new_size != old_size) {
+            flb_input_chunk_update_output_instances(chunk, new_size - old_size);
+        }
+    }
+
+    return ret;
+}
+
 static int route_payload_apply_outputs(struct flb_input_instance *ins,
                                        struct flb_route_payload *payload)
 {
@@ -295,12 +320,9 @@ static int route_payload_apply_outputs(struct flb_input_instance *ins,
         }
 
         if (direct_index == direct_count) {
-            write_ret = flb_input_chunk_write_header_v2(chunk->chunk,
-                                                        chunk->event_type,
-                                                        payload->tag,
-                                                        flb_sds_len(payload->tag),
-                                                        direct_routes,
-                                                        direct_count);
+            write_ret = write_direct_route_metadata(chunk, payload->tag,
+                                                    flb_sds_len(payload->tag),
+                                                    direct_routes, direct_count);
             if (write_ret != 0) {
                 flb_plg_warn(ins,
                              "failed to persist direct routes for chunk %s",
@@ -1066,12 +1088,8 @@ static int input_chunk_write_direct_route_metadata(struct flb_input_instance *in
     }
 
     if (direct_index == direct_count) {
-        write_ret = flb_input_chunk_write_header_v2(chunk->chunk,
-                                                    chunk->event_type,
-                                                    (char *) tag,
-                                                    tag_len,
-                                                    direct_routes,
-                                                    direct_count);
+        write_ret = write_direct_route_metadata(chunk, (char *) tag, tag_len,
+                                                direct_routes, direct_count);
         if (write_ret != 0) {
             flb_plg_warn(ins,
                          "failed to persist direct routes for chunk %s",
