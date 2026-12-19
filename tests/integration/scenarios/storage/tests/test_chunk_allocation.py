@@ -3,6 +3,7 @@
 import json
 import mmap
 from pathlib import Path
+import time
 
 import pytest
 import requests
@@ -112,3 +113,53 @@ def test_reused_chunk_budgets_adaptive_growth(storage_pipeline):
     assert target.stat().st_size == 384 * 1024
     manager.stop()
     assert "evicted" in Path(manager.log_file).read_text()
+
+
+def test_conditional_route_metadata_growth_is_accounted_for(tmp_path):
+    if mmap.PAGESIZE != 4096:
+        pytest.skip("This boundary case requires 4 KiB pages")
+
+    config = {
+        "service": {
+            "flush": 0.1, "grace": 1, "storage.path": str(tmp_path / "storage"),
+            "http_server": True, "http_port": "${FLUENT_BIT_HTTP_MONITORING_PORT}",
+        },
+        "pipeline": {
+            "inputs": [{
+                "name": "dummy", "tag": "app.logs", "storage.type": "filesystem",
+                "samples": 1, "copies": 52,
+                "dummy": json.dumps({"type": "log", "p": "x" * 43}),
+                "routes": {"logs": [{
+                    "name": "route_logs", "per_record_routing": True,
+                    "condition": {"op": "and", "rules": [
+                        {"field": "$type", "op": "eq", "value": "log"},
+                    ]},
+                    "to": {"outputs": ["out_null"]},
+                }]},
+            }],
+            "outputs": [{
+                "name": "null", "alias": "out_null", "match": "never_match",
+                "storage.total_limit_size": "1M",
+            }],
+        },
+    }
+    path = tmp_path / "fluent-bit.yaml"
+    path.write_text(yaml.safe_dump(config))
+    manager = FluentBitManager(str(path))
+    try:
+        manager.start()
+        url = f"http://127.0.0.1:{manager.http_monitoring_port}/api/v1/metrics"
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            response = requests.get(url, timeout=5)
+            response.raise_for_status()
+            output = response.json()["output"]["out_null"]
+            if output["proc_records"] == 52:
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("Timed out waiting for all 52 records to reach out_null")
+    finally:
+        manager.stop()
+
+    assert "filesystem chunk accounting underflow" not in Path(manager.log_file).read_text()
